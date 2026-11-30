@@ -5,29 +5,59 @@ const json=(value,status=200)=>Response.json(value,{status,headers});
 const decode=s=>Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/").padEnd(Math.ceil(s.length/4)*4,"=")),c=>c.charCodeAt(0));
 const parse=s=>JSON.parse(new TextDecoder().decode(decode(s)));
 let keyCache;
-async function authorize(request,env){
-  if(!env.TEAM_DOMAIN||!env.POLICY_AUD||!env.ALLOWED_EMAILS)return false;
-  const issuer=env.TEAM_DOMAIN.replace(/\/$/,"");
-  if(!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/i.test(issuer))return false;
-  const token=request.headers.get("Cf-Access-Jwt-Assertion");
-  if(!token||token.length>16000)return false;
-  try{
-    const parts=token.split(".");if(parts.length!==3)return false;
-    const [a,b,c]=parts,head=parse(a),payload=parse(b);
-    if(head.alg!=="RS256"||typeof head.kid!=="string")return false;
-    const now=Date.now()/1000;
-    if(payload.iss!==issuer||!Array.isArray(payload.aud)||!payload.aud.includes(env.POLICY_AUD)||!Number.isFinite(payload.exp)||payload.exp<=now||(payload.nbf!==undefined&&payload.nbf>now+30))return false;
-    const allowed=env.ALLOWED_EMAILS.split(",").map(x=>x.trim().toLowerCase()).filter(Boolean);
-    if(typeof payload.email!=="string"||!allowed.includes(payload.email.toLowerCase()))return false;
-    if(!keyCache||keyCache.issuer!==issuer||keyCache.expires<Date.now()||!keyCache.keys.some(k=>k.kid===head.kid)){
-      const r=await fetch(issuer+"/cdn-cgi/access/certs");if(!r.ok)return false;
-      const {keys}=await r.json();if(!Array.isArray(keys))return false;
-      keyCache={issuer,keys,expires:Date.now()+300000};
+async function accessDenialReason(request, env) {
+  const issuer = env.TEAM_DOMAIN?.trim().replace(/\/$/, "");
+  const audience = env.POLICY_AUD?.trim();
+  const allowedEmails = (env.ALLOWED_EMAILS ?? "").split(",")
+    .map(email => email.trim().toLowerCase()).filter(Boolean);
+  if (!issuer || !audience || !allowedEmails.length) return "access_settings_missing";
+  if (!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/i.test(issuer)) return "team_domain_invalid";
+
+  const token = request.headers.get("Cf-Access-Jwt-Assertion")
+    ?? request.headers.get("Cookie")?.match(/(?:^|;\s*)CF_Authorization=([^;]+)/)?.[1];
+  if (!token) return "access_token_missing";
+  if (token.length > 16000) return "access_token_invalid";
+
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return "access_token_invalid";
+    const [encodedHeader, encodedPayload, signature] = parts;
+    const head = parse(encodedHeader);
+    const payload = parse(encodedPayload);
+    if (head.alg !== "RS256" || typeof head.kid !== "string") return "access_token_invalid";
+    if (payload.iss !== issuer) return "access_issuer_mismatch";
+    if (!Array.isArray(payload.aud) || !payload.aud.includes(audience)) return "access_audience_mismatch";
+    const now = Date.now() / 1000;
+    if (!Number.isFinite(payload.exp) || payload.exp <= now ||
+        (payload.nbf !== undefined && (!Number.isFinite(payload.nbf) || payload.nbf > now + 30))) {
+      return "access_token_time_invalid";
     }
-    const jwk=keyCache.keys.find(k=>k.kid===head.kid&&k.kty==="RSA");if(!jwk)return false;
-    const key=await crypto.subtle.importKey("jwk",jwk,{name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
-    return await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,decode(c),new TextEncoder().encode(a+"."+b));
-  }catch{return false}
+    if (typeof payload.email !== "string" || !allowedEmails.includes(payload.email.toLowerCase())) {
+      return "access_email_not_allowed";
+    }
+
+    if (!keyCache || keyCache.issuer !== issuer || keyCache.expires < Date.now() ||
+        !keyCache.keys.some(key => key.kid === head.kid)) {
+      try {
+        const response = await fetch(issuer + "/cdn-cgi/access/certs", { redirect: "error" });
+        if (!response.ok) return "access_keys_unavailable";
+        const { keys } = await response.json();
+        if (!Array.isArray(keys)) return "access_keys_unavailable";
+        keyCache = { issuer, keys, expires: Date.now() + 300000 };
+      } catch {
+        return "access_keys_unavailable";
+      }
+    }
+    const jwk = keyCache.keys.find(key => key.kid === head.kid && key.kty === "RSA");
+    if (!jwk) return "access_signing_key_missing";
+    const key = await crypto.subtle.importKey("jwk", jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    const verified = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(signature),
+      new TextEncoder().encode(encodedHeader + "." + encodedPayload));
+    return verified ? null : "access_signature_invalid";
+  } catch {
+    return "access_token_invalid";
+  }
 }
 function validPlan(p){
   const str=x=>typeof x==="string",num=x=>typeof x==="number"&&Number.isFinite(x),bool=x=>typeof x==="boolean",date=x=>str(x)&&/^\d{4}-\d{2}-\d{2}$/.test(x)&&!Number.isNaN(Date.parse(x)),month=x=>str(x)&&/^\d{4}-(0[1-9]|1[0-2])$/.test(x);
@@ -55,7 +85,11 @@ export class PlanStore extends DurableObject {
 }
 export default {
   async fetch(request,env){
-    if(!await authorize(request,env))return new Response("Access denied. Configure Cloudflare Access and the authorized accounts.",{status:403,headers});
+    const denialReason = await accessDenialReason(request, env);
+    if (denialReason) {
+      console.warn("Cloudflare Access denied", denialReason);
+      return new Response("Access denied. Configure Cloudflare Access and the authorized accounts.", { status: 403, headers });
+    }
     const url=new URL(request.url);
     if(url.pathname==="/api/plan"){
       if(!["GET","PUT"].includes(request.method))return json({error:"method"},405);
