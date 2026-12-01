@@ -5,6 +5,13 @@
   "workers_dev": true,
   "preview_urls": false,
   "keep_vars": true,
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "persist": true
+    }
+  },
   "assets": {
     "directory": "./cloud",
     "binding": "ASSETS",
