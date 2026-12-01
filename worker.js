@@ -10,7 +10,11 @@ async function accessDenialReason(request, env) {
   const audience = env.POLICY_AUD?.trim();
   const allowedEmails = (env.ALLOWED_EMAILS ?? "").split(",")
     .map(email => email.trim().toLowerCase()).filter(Boolean);
-  if (!issuer || !audience || !allowedEmails.length) return "access_settings_missing";
+  const missingBindings = [];
+  if (!issuer) missingBindings.push("TEAM_DOMAIN");
+  if (!audience) missingBindings.push("POLICY_AUD");
+  if (!allowedEmails.length) missingBindings.push("ALLOWED_EMAILS");
+  if (missingBindings.length) return `access_settings_missing: ${missingBindings.join(", ")}`;
   if (!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/i.test(issuer)) return "team_domain_invalid";
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion")
